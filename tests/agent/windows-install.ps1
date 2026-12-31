@@ -24,8 +24,8 @@ function Wait-For($Seconds, $Message, [scriptblock]$Check) {
   throw "FAILED: $Message (waited $Seconds s)"
 }
 function Get-AgentProcess {
-  @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
-    Where-Object { $_.CommandLine -like "*DeviceTracker\agent.ps1*" })
+  Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
+    Where-Object { $_.CommandLine -like "*DeviceTracker\agent.ps1*" }
 }
 
 $node = (Get-Command node.exe).Source
@@ -49,10 +49,11 @@ try {
   $n = (Get-Lines $received).Count
   Wait-For 200 "Task Scheduler ran the agent and a location arrived" { (Get-Lines $received).Count -gt $n }
 
-  Wait-For 200 "the next run started" { (Get-AgentProcess).Count -gt 0 }
+  Start-ScheduledTask -TaskName "DeviceTracker Agent"
+  Wait-For 30 "a run to kill has started" { @(Get-AgentProcess).Count -gt 0 }
   Get-AgentProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
   $n = (Get-Lines $received).Count
-  Write-Host "killed the running agent"
+  Assert (@(Get-AgentProcess).Count -eq 0) "the running agent was killed"
   Wait-For 200 "Windows started it again by itself and a location arrived" { (Get-Lines $received).Count -gt $n }
 
   $got = Get-Lines $received
