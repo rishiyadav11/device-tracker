@@ -36,8 +36,9 @@ Set-Content -Path $browser -Encoding ASCII -Value "@set DT_TEST_ACKED=$acked`r`n
 $server = Start-Process $node -PassThru -NoNewWindow -ArgumentList "`"$here\install-server.mjs`" 47691 `"$received`""
 try {
   Start-Sleep -Seconds 2
-  $env:DT_DEVICE = "dev1"; $env:DT_SECRET = "s3cret"; $env:DT_URL = "http://127.0.0.1:47691"
-  Invoke-RestMethod "$env:DT_URL/agent/install.ps1" | Invoke-Expression
+  # enroll.ps1 creates the device, then runs install.ps1, so this covers both.
+  $env:DT_TOKEN = "token"; $env:DT_URL = "http://127.0.0.1:47691"
+  Invoke-RestMethod "$env:DT_URL/agent/enroll.ps1" | Invoke-Expression
   $ErrorActionPreference = "Stop"
 
   Assert ((Get-Lines $received).Count -ge 1) "the installer sent a first location"

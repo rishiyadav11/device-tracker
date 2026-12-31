@@ -14,6 +14,10 @@ createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
     return res.end(readFileSync(path.join(agentDir, path.basename(req.url))));
   }
+  if (req.url === "/api/enroll") {
+    res.writeHead(201, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ deviceId: "dev1", secret: "s3cret" }));
+  }
   const ids = JSON.parse(raw).locations.map((l) => l.id);
   for (const id of ids) appendFileSync(received, id + "\r\n");
   res.writeHead(200, { "Content-Type": "application/json" });
