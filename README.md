@@ -94,21 +94,42 @@ to create the device and fetch a per-device secret).
 **Track on Windows** for a command scoped to just that device.
 
 Either way the command downloads [`public/agent/devicetracker-agent.ps1`](public/agent/devicetracker-agent.ps1)
-to `%LOCALAPPDATA%\DeviceTracker` and registers a Scheduled Task. This usually
-works from a normal (non-elevated) PowerShell; the script automatically falls
-back to `schtasks.exe` if the first method is denied. If both are blocked by
-local policy, re-run PowerShell **as Administrator** and try the command
-again — the script will tell you if this is needed. To stop, run
+to `%LOCALAPPDATA%\DeviceTracker`, opens a small browser window once so you can
+allow location access, and registers a Scheduled Task. PCs don't update
+themselves: re-run the command after changing the agent. To stop, run
 `irm <your-url>/agent/uninstall.ps1 | iex`.
 
-**Accuracy:** the agent uses the **Windows Location service** (WiFi-based
-positioning, ~tens of meters) when Location is enabled
-(Settings → Privacy & security → Location). If it's off, or the PC has no
-WiFi adapter, it falls back to **IP-based** location (city-level). Desktop PCs
-without GPS or WiFi are always approximate.
+**Not losing locations:** each location is written to
+`%LOCALAPPDATA%\DeviceTracker\queue` before any upload is tried, and deleted
+only after the server confirms its id. The id is created on the PC and is the
+row's primary key, so sending it twice stores it once.
+
+| What happens | Result |
+| --- | --- |
+| No Wi-Fi, or the site is down | Locations wait on disk and upload later with their original time |
+| Connection drops after the server saved it | Sent again under the same id, stored once |
+| Agent killed or PC loses power | Whatever was saved is still queued; Task Scheduler starts the agent again within 2 minutes |
+| Sleep | No tracking while asleep; the agent runs again on wake and unlock |
+| A run gets stuck | Stopped after 5 minutes so the next one can start |
+
+Limits: a location that was never found can't be saved. Without internet the
+PC may be unable to work out where it is, so there can be gaps. If Task
+Scheduler is blocked by policy, the installer uses a startup-folder loop, and
+killing that loop stops tracking until the next logon.
+
+`agent.log` in the same folder shows what recent runs did.
+
+**Accuracy:** the agent asks the installed Edge or Chrome first, then the
+**Windows Location service** (Settings > Privacy & security > Location), then
+falls back to **IP-based** location (city-level).
+
+**Tests:** `npm run test:agent` runs the real script while killing it, freezing
+it and breaking its connection. It needs PowerShell (`pwsh` on macOS/Linux). On
+GitHub, [`agent.yml`](.github/workflows/agent.yml) also installs the agent on
+Windows and kills it to check that Task Scheduler brings it back.
 
 **How it authenticates:** the setup command embeds a one-time per-device
-secret used as a bearer token against `POST /api/devices/[id]/location`.
+secret used as a bearer token against `POST /api/devices/[id]/locations`.
 Re-generating the command (`POST /api/devices/[id]/agent-setup`) rotates the
 secret and disables any previously installed agent for that device.
 
