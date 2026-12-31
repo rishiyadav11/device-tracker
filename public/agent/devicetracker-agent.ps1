@@ -98,7 +98,9 @@ function Invoke-BrowserRelay {
     $waitSeconds = 30
   } else {
     $processArgs += @("--window-size=200,150", "--window-position=-3000,-3000")
-    $waitSeconds = 10
+    # Must outlast the page's location search (up to 12s, maxWaitMs in
+    # lib/device-client.ts) plus browser startup and sending the report.
+    $waitSeconds = 20
   }
 
   # A browser launching successfully doesn't mean the page actually reported

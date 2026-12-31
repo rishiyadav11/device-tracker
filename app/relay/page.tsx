@@ -37,8 +37,9 @@ function RelayContent() {
       .finally(() => setTimeout(close, 400));
 
     // Safety net in case something hangs (e.g. a slow permission prompt) so
-    // the window doesn't sit open indefinitely.
-    const timeout = setTimeout(close, 15000);
+    // the window doesn't sit open indefinitely. Kept longer than the agent's
+    // own 20s limit so it never cuts off a report that is still being sent.
+    const timeout = setTimeout(close, 25000);
     return () => clearTimeout(timeout);
   }, [deviceId, secret]);
 
