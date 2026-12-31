@@ -18,6 +18,12 @@ Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
   Where-Object { $_.CommandLine -like "*loop-agent.ps1*" } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 
+# Send anything still waiting before the queue is deleted with the folder.
+$agentPath = Join-Path $dir "agent.ps1"
+if (Test-Path (Join-Path $dir "config.json")) {
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $agentPath -FlushOnly
+}
+
 Remove-Item -Force -Path $lnkPath
 Remove-Item -Recurse -Force -Path $dir
 

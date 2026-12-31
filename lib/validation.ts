@@ -17,3 +17,16 @@ export const locationReportSchema = z.object({
   accuracyMeters: z.number().nonnegative().optional(),
   source: z.enum(["gps", "ip"]).default("gps"),
 });
+
+// Uploads from the Windows agent's on-disk queue. `id` is created on the PC and
+// becomes the row's primary key, which is what makes a repeated upload harmless.
+export const queuedLocationSchema = locationReportSchema.extend({
+  id: z.uuid(),
+  capturedAt: z.iso.datetime(),
+});
+
+// Items are checked one by one, so a single bad one can't block the rest.
+export const locationBatchSchema = z.object({
+  sentAt: z.iso.datetime(),
+  locations: z.array(z.unknown()).min(1).max(200),
+});

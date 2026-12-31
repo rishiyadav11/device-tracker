@@ -1,0 +1,37 @@
+name: Windows agent
+
+on:
+  push:
+    paths: ["public/agent/**", "tests/agent/**", ".github/workflows/agent.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  failures:
+    name: Failure tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/agent/github-reporter.mjs --test-reporter-destination=stdout tests/agent/agent.test.mjs
+
+  install:
+    name: Real install, kill and restart
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/agent/windows-install.ps1
+        shell: cmd

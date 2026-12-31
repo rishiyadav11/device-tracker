@@ -1,13 +1,16 @@
 <#
   DeviceTracker agent installer.
 
-  Downloads the agent script and registers a Scheduled Task that runs it at
-  logon and every 2 minutes, in the background, for the current user.
+  Downloads the agent and registers a Scheduled Task for the current user that
+  runs it every 2 minutes, and right after logon, unlock, waking from sleep
+  and connecting to a network.
 
   Credentials are read from environment variables so the whole thing can be
   run with a single `irm ... | iex` command:
 
     $env:DT_DEVICE='<device-id>'; $env:DT_SECRET='<secret>'; $env:DT_URL='<https url>'; irm <url>/agent/install.ps1 | iex
+
+  Safe to run again: locations still waiting to upload are kept.
 #>
 
 $DeviceId = $env:DT_DEVICE
@@ -23,171 +26,186 @@ $BaseUrl = $BaseUrl.TrimEnd("/")
 $taskName = "DeviceTracker Agent"
 $dir = Join-Path $env:LOCALAPPDATA "DeviceTracker"
 $agentPath = Join-Path $dir "agent.ps1"
+$configPath = Join-Path $dir "config.json"
+$psExe = (Get-Command powershell.exe).Source
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
+$old = $null
+if (Test-Path $configPath) {
+  try { $old = Get-Content -Raw -Path $configPath | ConvertFrom-Json } catch {}
+}
+# Being set up as a different device: send what the old one still has queued
+# while its credentials are still here.
+if ($old -and $old.deviceId -and $old.deviceId -ne $DeviceId -and (Test-Path $agentPath)) {
+  Write-Host "Uploading locations saved for the previous device..."
+  & $psExe -NoProfile -ExecutionPolicy Bypass -File $agentPath -FlushOnly
+}
+
+# Downloaded beside the current agent and swapped in only when complete, so a
+# dropped connection can't leave a broken one behind.
 Write-Host "Downloading agent..."
 try {
-  Invoke-WebRequest -Uri "$BaseUrl/agent/devicetracker-agent.ps1" -OutFile $agentPath -UseBasicParsing
+  Invoke-WebRequest -Uri "$BaseUrl/agent/devicetracker-agent.ps1" -OutFile "$agentPath.new" -UseBasicParsing
+  $parseErrors = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile("$agentPath.new", [ref]$null, [ref]$parseErrors)
+  if ($parseErrors.Count -gt 0) { throw "the downloaded file is not a valid script" }
+  Move-Item -Force -Path "$agentPath.new" -Destination $agentPath
 } catch {
   Write-Error "Could not download the agent: $($_.Exception.Message)"
   return
 }
 
-# --- Register the background Scheduled Task -------------------------------
-# Registration can fail with "Access is denied" on some Windows setups (local
-# policy, managed/corporate devices, some Home builds), even for a task that
-# only runs as the current user. Three tiers, each only attempted if the
-# previous one failed:
-#   1. The modern cmdlet, non-elevated.
-#   2. schtasks.exe, non-elevated (works in some environments where the
-#      cmdlet's CIM provider is blocked but the task itself wouldn't be).
-#   3. Self-elevate via a UAC prompt and register from there - this is the
-#      one that actually succeeds when the account is genuinely restricted
-#      from scheduling tasks at all.
-$psExe = (Get-Command powershell.exe).Source
-$psArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$agentPath`" " +
-          "-DeviceId $DeviceId -Secret $Secret -BaseUrl $BaseUrl"
+$config = [ordered]@{ deviceId = $DeviceId; secret = $Secret; baseUrl = $BaseUrl }
+if ($old.port) { $config.port = $old.port }
+if ($old.browserPath) { $config.browserPath = $old.browserPath }
+$config | ConvertTo-Json | Set-Content -Path "$configPath.new" -Encoding UTF8
+Move-Item -Force -Path "$configPath.new" -Destination $configPath
 
+# Stop an older startup-folder loop so two copies don't run side by side.
+Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -like "*loop-agent.ps1*" } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+# Before the task exists, so the window asking for location access is this one.
+Write-Host "Sending a first location now..."
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $agentPath -Setup
+
+# --- Background Scheduled Task ----------------------------------------------
+# ExecutionTimeLimit matters: only one copy may run at a time, so without it a
+# single stuck run would block tracking for 3 days (the Windows default).
+function ConvertTo-XmlText([string]$Text) { [Security.SecurityElement]::Escape($Text) }
+$user = ConvertTo-XmlText ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+$wakeQuery = ConvertTo-XmlText "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>"
+$netLog = "Microsoft-Windows-NetworkProfile/Operational"
+$netQuery = ConvertTo-XmlText "<QueryList><Query Id='0' Path='$netLog'><Select Path='$netLog'>*[System[EventID=10000]]</Select></Query></QueryList>"
+$taskArgs = ConvertTo-XmlText "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$agentPath`""
+$startAt = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+
+function Get-TaskXml([string]$EventTriggers) {
+  @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Reports this PC's location to DeviceTracker in the background.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition><Interval>PT2M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>$startAt</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>$user</UserId></LogonTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>$user</UserId></SessionStateChangeTrigger>
+    $EventTriggers
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$user</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>$(ConvertTo-XmlText $psExe)</Command><Arguments>$taskArgs</Arguments></Exec>
+  </Actions>
+</Task>
+"@
+}
+$fullXml = Get-TaskXml ("<EventTrigger><Enabled>true</Enabled><Subscription>$wakeQuery</Subscription></EventTrigger>" +
+  "<EventTrigger><Enabled>true</Enabled><Subscription>$netQuery</Subscription></EventTrigger>")
+
+# Some PCs refuse event triggers or the cmdlet, so try simpler ways in turn.
 $taskInstalled = $false
-try {
-  $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $psArgs
-  $atLogon = New-ScheduledTaskTrigger -AtLogOn
-  $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date) `
-    -RepetitionInterval (New-TimeSpan -Minutes 2) `
-    -RepetitionDuration (New-TimeSpan -Days 3650)
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-
-  Register-ScheduledTask -TaskName $taskName -Action $action `
-    -Trigger $atLogon, $repeat -Settings $settings `
-    -Description "Reports this PC's location to DeviceTracker in the background." `
-    -Force -ErrorAction Stop | Out-Null
-  $taskInstalled = $true
-} catch {
-  Write-Host "Standard task registration was denied. Trying an alternate method..." -ForegroundColor Yellow
+foreach ($xml in @($fullXml, (Get-TaskXml ""))) {
+  if ($taskInstalled) { break }
   try {
-    $trValue = "`"$psExe`" $psArgs"
-    schtasks.exe /Create /TN $taskName /TR $trValue /SC MINUTE /MO 2 /RL LIMITED /F 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) { $taskInstalled = $true }
+    Register-ScheduledTask -TaskName $taskName -Xml $xml -Force -ErrorAction Stop | Out-Null
+    $taskInstalled = $true
   } catch {
-    # fall through to elevation
+    Write-Host "Task registration was refused: $($_.Exception.Message)" -ForegroundColor Yellow
   }
 }
 
+$xmlPath = Join-Path $dir "task.xml"
 if (-not $taskInstalled) {
-  Write-Host "This Windows account isn't allowed to schedule tasks without elevation." -ForegroundColor Yellow
-  Write-Host "Requesting administrator access to finish installing (approve the prompt that appears)..." -ForegroundColor Yellow
-
-  $registerScript = Join-Path $dir "register-task.ps1"
-  @'
-param(
-  [Parameter(Mandatory)][string]$TaskName,
-  [Parameter(Mandatory)][string]$AgentPath,
-  [Parameter(Mandatory)][string]$DeviceId,
-  [Parameter(Mandatory)][string]$Secret,
-  [Parameter(Mandatory)][string]$BaseUrl
-)
-try {
-  $psArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$AgentPath`" -DeviceId $DeviceId -Secret $Secret -BaseUrl $BaseUrl"
-  $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $psArgs
-  $atLogon = New-ScheduledTaskTrigger -AtLogOn
-  $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $atLogon, $repeat -Settings $settings -Description "Reports this PC's location to DeviceTracker in the background." -Force -ErrorAction Stop | Out-Null
-  exit 0
-} catch {
-  exit 1
-}
-'@ | Set-Content -Path $registerScript -Encoding UTF8
-
+  $fullXml | Set-Content -Path $xmlPath -Encoding Unicode
   try {
-    $proc = Start-Process -FilePath $psExe -ArgumentList @(
-      "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $registerScript,
-      "-TaskName", $taskName, "-AgentPath", $agentPath,
-      "-DeviceId", $DeviceId, "-Secret", $Secret, "-BaseUrl", $BaseUrl
-    ) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    schtasks.exe /Create /TN $taskName /XML $xmlPath /F 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { $taskInstalled = $true }
+  } catch {}
+}
+if (-not $taskInstalled) {
+  Write-Host "Requesting administrator access to finish installing (approve the prompt that appears)..." -ForegroundColor Yellow
+  try {
+    $proc = Start-Process -FilePath "schtasks.exe" -Verb RunAs -Wait -PassThru -ErrorAction Stop `
+      -ArgumentList "/Create /TN `"$taskName`" /XML `"$xmlPath`" /F"
     if ($proc.ExitCode -eq 0) { $taskInstalled = $true }
   } catch {
     Write-Host "Elevated install did not complete: $($_.Exception.Message)" -ForegroundColor Yellow
   }
 }
+Remove-Item -Force -Path $xmlPath -ErrorAction SilentlyContinue
 
-# --- Tier 4: Startup-folder loop (needs no special permission at all) -----
-# If Task Scheduler is blocked entirely by local policy, even elevation won't
-# help. The Startup folder is a completely different, unprivileged mechanism
-# every standard Windows account can write to for itself: a shortcut there
-# runs automatically at every logon. Combined with a small self-looping
-# script, this gets the same "report every 2 minutes while logged on" result
-# without touching Task Scheduler at all.
+# --- Last resort: startup-folder loop ----------------------------------------
+# For PCs where Task Scheduler is blocked entirely. It survives sleep, lost
+# Wi-Fi and the agent being killed, but nothing restarts the loop itself
+# before the next logon.
+$lnkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "DeviceTracker Agent.lnk"
 $usedStartupFallback = $false
-if (-not $taskInstalled) {
+if ($taskInstalled) {
+  Remove-Item -Force -Path $lnkPath -ErrorAction SilentlyContinue
+} else {
   Write-Host "Falling back to a startup-folder method that needs no special permissions..." -ForegroundColor Yellow
-
   $loopScript = Join-Path $dir "loop-agent.ps1"
   @'
-param([string]$AgentPath, [string]$DeviceId, [string]$Secret, [string]$BaseUrl)
+param([string]$AgentPath)
 while ($true) {
   try {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AgentPath -DeviceId $DeviceId -Secret $Secret -BaseUrl $BaseUrl
+    $p = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru `
+      -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$AgentPath`""
+    if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force }
   } catch {}
   Start-Sleep -Seconds 120
 }
 '@ | Set-Content -Path $loopScript -Encoding UTF8
 
-  # Stop any previously started loop for this device so they don't pile up.
-  Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*loop-agent.ps1*" } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
   try {
-    $startupDir = [Environment]::GetFolderPath("Startup")
-    $lnkPath = Join-Path $startupDir "DeviceTracker Agent.lnk"
-    $loopArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$loopScript`" " +
-                "-AgentPath `"$agentPath`" -DeviceId $DeviceId -Secret $Secret -BaseUrl $BaseUrl"
-
+    $loopArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$loopScript`" -AgentPath `"$agentPath`""
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($lnkPath)
     $shortcut.TargetPath = $psExe
     $shortcut.Arguments = $loopArgs
     $shortcut.WindowStyle = 7
     $shortcut.Save()
-
-    # Start it right now too, so tracking begins immediately instead of
-    # waiting for the next logon.
-    Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList @(
-      "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $loopScript,
-      "-AgentPath", $agentPath, "-DeviceId", $DeviceId, "-Secret", $Secret, "-BaseUrl", $BaseUrl
-    ) | Out-Null
-
-    $taskInstalled = $true
+    Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList $loopArgs
     $usedStartupFallback = $true
   } catch {
     Write-Host "Startup-folder fallback also failed: $($_.Exception.Message)" -ForegroundColor Red
   }
 }
 
-# Send a first location regardless of whether background tracking installed,
-# so something shows up on the dashboard even if scheduling still failed.
-Write-Host "Sending a first location now..."
-try {
-  & $psExe -NoProfile -ExecutionPolicy Bypass -File $agentPath `
-    -DeviceId $DeviceId -Secret $Secret -BaseUrl $BaseUrl
-} catch {
-  Write-Host "Could not send an initial location: $($_.Exception.Message)" -ForegroundColor Yellow
-}
-
 Write-Host ""
-if ($taskInstalled -and -not $usedStartupFallback) {
-  Write-Host "Done. This PC will now report its location at logon and every 2 minutes." -ForegroundColor Green
-  Write-Host "To stop tracking, run:  irm $BaseUrl/agent/uninstall.ps1 | iex"
-} elseif ($taskInstalled -and $usedStartupFallback) {
-  Write-Host "Done. This PC now reports its location every 2 minutes while you're logged in," -ForegroundColor Green
-  Write-Host "restarting automatically each time you log in (Task Scheduler was blocked on this PC," -ForegroundColor Green
-  Write-Host "so this uses a startup-folder entry instead)." -ForegroundColor Green
-  Write-Host "To stop tracking, run:  irm $BaseUrl/agent/uninstall.ps1 | iex"
+if ($taskInstalled) {
+  Write-Host "Done. This PC reports its location every 2 minutes. Offline locations are saved and sent later." -ForegroundColor Green
+} elseif ($usedStartupFallback) {
+  Write-Host "Done. This PC reports its location every 2 minutes while you're logged in. Task Scheduler" -ForegroundColor Green
+  Write-Host "is blocked here, so if the background process is stopped it restarts at your next login." -ForegroundColor Green
 } else {
-  Write-Host "This PC sent one location, but background tracking could not be installed by any" -ForegroundColor Yellow
-  Write-Host "method. This PC's Windows account is unusually locked down." -ForegroundColor Yellow
-  Write-Host "Location won't update again until you re-run this command." -ForegroundColor Yellow
+  Write-Host "Background tracking could not be installed by any method, so the location won't" -ForegroundColor Yellow
+  Write-Host "update again until you re-run this command." -ForegroundColor Yellow
 }
+if (-not (Test-Path (Join-Path $dir "browser-location-allowed"))) {
+  Write-Host "The browser wasn't allowed to share a location, so less accurate methods are used." -ForegroundColor Yellow
+  Write-Host "To change that, run this command again and click Allow." -ForegroundColor Yellow
+}
+Write-Host "To stop tracking, run:  irm $BaseUrl/agent/uninstall.ps1 | iex"
